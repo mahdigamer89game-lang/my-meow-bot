@@ -1,867 +1,430 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 import asyncio
+import json
 import logging
 import os
-import random
-import string
-from aiohttp import web
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+import secrets
 import psycopg2
-from psycopg2 import pool
+from psycopg2.extras import RealDictCursor
+from aiohttp import web
 
-TOKEN = os.environ.get("TOKEN")
-DATABASE_URL = os.environ.get("DATABASE_URL")
-ADMIN_ID = 1713081033
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    ReplyKeyboardMarkup, KeyboardButton,
+)
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ContextTypes, filters,
+)
+
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+
+# ==================== تنظیمات رندر (Environment Variables) ====================
+TOKEN = os.environ.get("BOT_TOKEN", "8985946672:AAEE0OGCl9-et8VKhN_PmdGOWzgQ81xduC8")
+DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://meowuser:AnrVtkzHOf2bmKtYjDSLuOaRzwnvv9P8@dpg-dbmpbkbm8hqs73b3f560-a/meowbot_ot06")
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "1713081033"))
 CARD_NUMBER = "5047061673513814"
 CARD_NAME = "صادقی"
-REFERRAL_REWARD = 150000
-MIN_WITHDRAW = 500000
-MIN_REFERRALS = 5
-USERS_PER_PAGE = 10
 
-REQUIRED_CHANNELS = [
-    {"id": "@Channle_Meowie_Buy", "link": "https://t.me/Channle_Meowie_Buy"},
-    {"id": "@Meow_Point_Free", "link": "https://t.me/Meow_Point_Free"},
-]
+API_ID = int(os.environ.get("API_ID", "3968109039681090"))
+API_HASH = os.environ.get("API_HASH", "d6ba5b98765738ec07a49977e3b7f2a0")
+SESSION_STRING = os.environ.get("SESSION_STRING", "YOUR_SESSION_STRING_HERE")
+MEOW_GROUP = "https://t.me/+wVJGSw-tT1I4NGI0"
 
-logging.basicConfig(level=logging.INFO)
-connection_pool = psycopg2.pool.SimpleConnectionPool(1, 20, dsn=DATABASE_URL)
+CHANNEL_1 = "@Channle_Meowie_Buy"
+CHANNEL_2 = "@Meow_Point_Free"
 
-def db_execute(query, params=None, fetch=False):
-    conn = connection_pool.getconn()
-    try:
-        c = conn.cursor()
-        c.execute(query, params)
-        result = c.fetchone() if fetch else None
-        conn.commit()
-        c.close()
-        return result
-    except Exception as e:
-        conn.rollback()
-        logging.error(f"DB Error: {e}")
-        raise
-    finally:
-        connection_pool.putconn(conn)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger(__name__)
 
-def db_execute_all(query, params=None):
-    conn = connection_pool.getconn()
-    try:
-        c = conn.cursor()
-        c.execute(query, params)
-        result = c.fetchall()
-        c.close()
-        return result
-    except Exception as e:
-        logging.error(f"DB Error: {e}")
-        raise
-    finally:
-        connection_pool.putconn(conn)
+# ==================== دیتابیس PostgreSQL ====================
+def get_conn():
+    return psycopg2.connect(DATABASE_URL)
 
 def init_db():
-    queries = [
-        """CREATE TABLE IF NOT EXISTS users (
-            user_id BIGINT PRIMARY KEY,
-            wallet BIGINT DEFAULT 0,
-            ref_code VARCHAR(10) UNIQUE,
-            referred_by BIGINT,
-            referrals_count INTEGER DEFAULT 0,
-            total_reward BIGINT DEFAULT 0,
-            full_name TEXT,
-            username TEXT,
-            joined_at TIMESTAMP DEFAULT NOW(),
-            notes TEXT DEFAULT ''
-        )""",
-        """CREATE TABLE IF NOT EXISTS pending_charges (
-            id SERIAL PRIMARY KEY, user_id BIGINT, amount BIGINT, photo_id TEXT, card_photo_id TEXT, status TEXT DEFAULT 'pending'
-        )""",
-        """CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)""",
-        """CREATE TABLE IF NOT EXISTS states (user_id BIGINT PRIMARY KEY, state TEXT, data TEXT)""",
-        """CREATE TABLE IF NOT EXISTS withdraw_requests (
-            id SERIAL PRIMARY KEY, user_id BIGINT, amount BIGINT, card TEXT, status TEXT DEFAULT 'pending'
-        )""",
-        """CREATE TABLE IF NOT EXISTS transactions (
-            id SERIAL PRIMARY KEY, user_id BIGINT, amount BIGINT, type TEXT, description TEXT, created_at TIMESTAMP DEFAULT NOW()
-        )""",
-        """CREATE TABLE IF NOT EXISTS pending_refs (user_id BIGINT PRIMARY KEY, ref_code VARCHAR(20))"""
-    ]
-    for q in queries:
-        try: db_execute(q)
-        except Exception as e: logging.error(f"Init DB error: {e}")
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE IF NOT EXISTS users (user_id BIGINT PRIMARY KEY)")
+        alters = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet BIGINT DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS notes TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_at TIMESTAMP DEFAULT NOW()",
+        ]
+        for stmt in alters:
+            cur.execute(stmt)
 
-init_db()
+        cur.execute("""CREATE TABLE IF NOT EXISTS pending_charges (
+            id SERIAL PRIMARY KEY, user_id BIGINT, amount BIGINT DEFAULT 0,
+            card_photo TEXT, receipt_photo TEXT, status TEXT DEFAULT 'pending', 
+            created_at TIMESTAMP DEFAULT NOW())""")
 
-def get_setting(key, default):
-    r = db_execute("SELECT value FROM settings WHERE key=%s", (key,), fetch=True)
-    if r is None:
-        db_execute("INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING", (key, str(default)))
-        return default
-    return int(r[0])
+        cur.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+        cur.execute("""CREATE TABLE IF NOT EXISTS states (user_id BIGINT PRIMARY KEY, state TEXT, data TEXT)""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS orders (
+            id SERIAL PRIMARY KEY, user_id BIGINT, amount REAL, price BIGINT, 
+            card_number TEXT, status TEXT DEFAULT 'pending', created_at TIMESTAMP DEFAULT NOW())""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS transactions (
+            id SERIAL PRIMARY KEY, user_id BIGINT, type TEXT, amount BIGINT, 
+            description TEXT, created_at TIMESTAMP DEFAULT NOW())""")
 
-def set_setting(key, value):
-    db_execute("""INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value""", (key, str(value)))
+        cur.execute("INSERT INTO settings (key, value) VALUES ('price_high', '2100') ON CONFLICT (key) DO NOTHING")
+        cur.execute("INSERT INTO settings (key, value) VALUES ('price_low', '2500') ON CONFLICT (key) DO NOTHING")
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        logger.error(f"DB Init Error: {e}")
 
-def get_price_high(): return get_setting("price_high", 2100)
-def get_price_low(): return get_setting("price_low", 2500)
-def get_threshold(): return get_setting("threshold", 100)
+def db(query, params=(), one=False, many=False):
+    conn = get_conn()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute(query, params)
+    result = None
+    if one: result = cur.fetchone()
+    elif many: result = cur.fetchall()
+    conn.commit()
+    cur.close()
+    conn.close()
+    return result
 
-def gen_ref_code():
-    while True:
-        code = ''.join(random.choices(string.ascii_lowercase + string.digits, k=6))
-        r = db_execute("SELECT 1 FROM users WHERE ref_code=%s", (code,), fetch=True)
-        if not r: return code
-
-def get_wallet(uid):
-    r = db_execute("SELECT wallet FROM users WHERE user_id=%s", (uid,), fetch=True)
-    if r is None:
-        db_execute("INSERT INTO users (user_id, wallet, ref_code) VALUES (%s, 0, %s)", (uid, gen_ref_code()))
-        return 0
-    return r[0]
-
-def add_wallet(uid, delta, description=""):
-    new = get_wallet(uid) + delta
-    db_execute("""INSERT INTO users (user_id, wallet) VALUES (%s, %s) ON CONFLICT (user_id) DO UPDATE SET wallet = EXCLUDED.wallet""", (uid, new))
-    if description:
-        db_execute("INSERT INTO transactions (user_id, amount, type, description) VALUES (%s, %s, %s, %s)", (uid, delta, "add" if delta > 0 else "sub", description))
-    return new
-
-def add_transaction(uid, amount, ttype, desc):
-    db_execute("INSERT INTO transactions (user_id, amount, type, description) VALUES (%s, %s, %s, %s)", (uid, amount, ttype, desc))
-
-def get_user(uid):
-    return db_execute("SELECT user_id, wallet, ref_code, referred_by, referrals_count, total_reward, full_name, username, joined_at, notes FROM users WHERE user_id=%s", (uid,), fetch=True)
-
-def get_user_by_ref(code):
-    return db_execute("SELECT user_id FROM users WHERE ref_code=%s", (code,), fetch=True)
-
-def user_exists(uid):
-    r = db_execute("SELECT 1 FROM users WHERE user_id=%s", (uid,), fetch=True)
-    return r is not None
-
-def get_all_users():
-    rows = db_execute_all("SELECT user_id FROM users ORDER BY joined_at DESC")
-    return [r[0] for r in rows]
-
-def get_users_page(page=0):
-    offset = page * USERS_PER_PAGE
-    return db_execute_all("SELECT user_id, full_name, username, wallet FROM users ORDER BY joined_at DESC LIMIT %s OFFSET %s", (USERS_PER_PAGE, offset))
-
-def get_users_count():
-    r = db_execute("SELECT COUNT(*) FROM users", fetch=True)
-    return r[0] if r else 0
-
-def search_users(query):
-    q = f"%{query}%"
-    return db_execute_all("""SELECT user_id, full_name, username, wallet FROM users WHERE full_name ILIKE %s OR username ILIKE %s OR CAST(user_id AS TEXT) LIKE %s ORDER BY joined_at DESC LIMIT 20""", (q, q, q))
-
-def fa_to_en(text):
-    return text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
-
-def set_state(uid, state, data=""):
-    db_execute("""INSERT INTO states (user_id, state, data) VALUES (%s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET state = EXCLUDED.state, data = EXCLUDED.data""", (uid, state, data))
-
+def get_user(uid): return db("SELECT * FROM users WHERE user_id = %s", (uid,), one=True)
+def get_setting(key, default=None):
+    row = db("SELECT value FROM settings WHERE key = %s", (key,), one=True)
+    return row["value"] if row else default
+def set_setting(key, value): db("INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (key, str(value)))
 def get_state(uid):
-    r = db_execute("SELECT state, data FROM states WHERE user_id=%s", (uid,), fetch=True)
-    return (r[0], r[1]) if r else (None, "")
+    row = db("SELECT state, data FROM states WHERE user_id = %s", (uid,), one=True)
+    if not row: return None, None
+    return row["state"], json.loads(row["data"]) if row["data"] else None
+def set_state(uid, state, data=None):
+    dj = json.dumps(data, ensure_ascii=False) if data else None
+    db("INSERT INTO states (user_id, state, data) VALUES (%s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET state = EXCLUDED.state, data = EXCLUDED.data", (uid, state, dj))
+def clear_state(uid): db("DELETE FROM states WHERE user_id = %s", (uid,))
+def add_tx(uid, ttype, amount, desc): db("INSERT INTO transactions (user_id, type, amount, description) VALUES (%s, %s, %s, %s)", (uid, ttype, amount, desc))
+def is_admin(uid): return uid == ADMIN_ID
 
-def clear_state(uid):
-    db_execute("DELETE FROM states WHERE user_id=%s", (uid,))
-
-def is_admin(uid):
-    return uid == ADMIN_ID
-
-async def check_membership(context, uid):
-    not_joined = []
-    for ch in REQUIRED_CHANNELS:
-        try:
-            member = await context.bot.get_chat_member(ch["id"], uid)
-            if member.status in ["left", "kicked"]: not_joined.append(ch)
-        except: not_joined.append(ch)
-    return not_joined
-def main_kb(uid=None):
-    rows = [
-        [KeyboardButton("🛒 خرید میو پوینت")],
-        [KeyboardButton("💰 کیف پول"), KeyboardButton("📞 پشتیبانی")],
-        [KeyboardButton("👥 دعوت دوستان"), KeyboardButton("🤝 چطور اعتماد کنم")],
-        [KeyboardButton("📊 موجودی ما چقدره"), KeyboardButton("📖 راهنما")],
-    ]
-    if uid and is_admin(uid):
-        rows.append([KeyboardButton("🔐 پنل ادمین")])
+# ==================== کیبوردها ====================
+def main_kb(adm=False):
+    rows = [[KeyboardButton("🛒 خرید میو پوینت")], [KeyboardButton("💰 کیف پول"), KeyboardButton("📞 پشتیبانی")], [KeyboardButton("🔙 بازگشت")]]
+    if adm: rows.append([KeyboardButton("🔐 پنل ادمین")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
-def wallet_kb():
-    return ReplyKeyboardMarkup([[KeyboardButton("💳 شارژ کیف پول")], [KeyboardButton("🔙 بازگشت")]], resize_keyboard=True)
+def wallet_kb(): return ReplyKeyboardMarkup([[KeyboardButton("💳 شارژ کیف پول")], [KeyboardButton("🔙 بازگشت")]], resize_keyboard=True)
+def admin_kb(): return ReplyKeyboardMarkup([[KeyboardButton("📊 آمار")], [KeyboardButton("🔙 بازگشت")]], resize_keyboard=True)
 
-def admin_kb():
-    return ReplyKeyboardMarkup([
-        [KeyboardButton("📢 پیام همگانی")], [KeyboardButton("👥 لیست کاربران")],
-        [KeyboardButton("💵 قیمت بالای 100"), KeyboardButton("💵 قیمت پایین 100")],
-        [KeyboardButton("💰 شارژ همه کاربران"), KeyboardButton("🎁 جایزه همه کاربران")],
-        [KeyboardButton("💸 کسر جایزه از همه کاربران")], [KeyboardButton("🔙 بازگشت")]
-    ], resize_keyboard=True)
+def tier_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("💎 بالای ۱۰۰ میلیون", callback_data="tier:high")], [InlineKeyboardButton("⚡️ پایین ۱۰۰ میلیون", callback_data="tier:low")], [InlineKeyboardButton("🔙 لغو", callback_data="cancel")]])
 
-def user_manage_kb(target_uid):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💰 شارژ کیف پول", callback_data=f"um_charge_{target_uid}")],
-        [InlineKeyboardButton("💸 کسر از کیف پول", callback_data=f"um_deduct_{target_uid}")],
-        [InlineKeyboardButton("👥 افزودن رفرال", callback_data=f"um_ref_{target_uid}")],
-        [InlineKeyboardButton("📊 اطلاعات کامل", callback_data=f"um_info_{target_uid}")],
-        [InlineKeyboardButton("📢 ارسال پیام", callback_data=f"um_msg_{target_uid}")],
-        [InlineKeyboardButton("📜 سفارش‌ها", callback_data=f"um_orders_{target_uid}")],
-        [InlineKeyboardButton("🎁 افزودن جایزه دعوت", callback_data=f"um_bonus_{target_uid}")],
-        [InlineKeyboardButton("📝 یادداشت شخصی", callback_data=f"um_note_{target_uid}")],
-        [InlineKeyboardButton("📊 تاریخچه تراکنش‌ها", callback_data=f"um_history_{target_uid}")],
-        [InlineKeyboardButton("🗑 حذف کاربر", callback_data=f"um_delete_{target_uid}")],
-    ])
+def pay_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("💰 پرداخت با کیف پول", callback_data="pay_wallet")], [InlineKeyboardButton("🔙 لغو", callback_data="cancel")]])
 
-def cancel_kb():
-    return ReplyKeyboardMarkup([[KeyboardButton("🔙 بازگشت")]], resize_keyboard=True)
+# ==================== اتصال به ربات میو (Telethon) ====================
+async def auto_meow_transfer(amount_millions, card_number):
+    try:
+        # روی سرور رندر نیازی به پروکسی نیست، اما اگه لوکال تست کردی پروکسی رو اضافه کن
+        async with TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH) as client:
+            entity = await client.get_entity(MEOW_GROUP)
+            await client.send_message(entity, "بانک میویی")
+            await asyncio.sleep(3)
+            
+            messages = await client.get_messages(entity, limit=5)
+            clicked = False
+            for msg in messages:
+                if msg.buttons:
+                    for row in msg.buttons:
+                        for btn in row:
+                            if "کارت به کارت" in btn.text:
+                                await btn.click()
+                                clicked = True
+                                break
+                    if clicked: break
+            if not clicked: return False, "پنل بانک میویی یافت نشد."
+            await asyncio.sleep(3)
+            
+            messages = await client.get_messages(entity, limit=5)
+            reply_to = None
+            for msg in messages:
+                if msg.sender_id and msg.buttons:
+                    reply_to = msg
+                    break
+            if not reply_to: return False, "پیام راهنما یافت نشد."
+            
+            text_to_send = f"{amount_millions}میلیون\n{card_number}"
+            await reply_to.reply(text_to_send)
+            await asyncio.sleep(3)
+            
+            messages = await client.get_messages(entity, limit=5)
+            confirm_clicked = False
+            for msg in messages:
+                if msg.buttons:
+                    for row in msg.buttons:
+                        for btn in row:
+                            if "✅" in btn.text or "تایید" in btn.text:
+                                await btn.click()
+                                confirm_clicked = True
+                                break
+                    if confirm_clicked: break
+            if not confirm_clicked: return False, "دکمه تایید یافت نشد."
+            await asyncio.sleep(4)
+            
+            messages = await client.get_messages(entity, limit=5)
+            for msg in messages:
+                if msg.text:
+                    if "اطلاعات اشتباه" in msg.text:
+                        return False, "اطلاعات اشتباه است (ربات میو کارت را قبول نکرد)."
+                    if "موفقیت" in msg.text or "واریز شد" in msg.text:
+                        return True, "واریز با موفقیت انجام شد."
+            return False, "پاسخی از ربات میو دریافت نشد."
+    except Exception as e:
+        logger.error(f"Telethon Error: {e}")
+        return False, f"خطای سیستمی: {str(e)}"
 
-def join_kb(not_joined):
-    buttons = [[InlineKeyboardButton(f"📢 عضویت در {ch['id']}", url=ch["link"])] for ch in not_joined]
-    buttons.append([InlineKeyboardButton("✅ تلاش مجدد", callback_data="check_join")])
-    return InlineKeyboardMarkup(buttons)
+# ==================== استارت ====================
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    tg_user = update.effective_user
+    uid = tg_user.id
+    user = get_user(uid)
+    if not user:
+        db("INSERT INTO users (user_id, full_name, username) VALUES (%s, %s, %s)", (uid, tg_user.full_name, tg_user.username))
+    await update.message.reply_text(f"سلام {tg_user.first_name}! به ربات میو خوش آمدید 🐱", reply_markup=main_kb(is_admin(uid)))
 
-async def process_start_logic(update, context, uid, user):
-    is_new = not user_exists(uid)
-    pending = db_execute("SELECT ref_code FROM pending_refs WHERE user_id=%s", (uid,), fetch=True)
-    if is_new:
-        db_execute("INSERT INTO users (user_id, wallet, ref_code, full_name, username) VALUES (%s, 0, %s, %s, %s)", (uid, gen_ref_code(), user.full_name, user.username or ""))
-    else:
-        db_execute("UPDATE users SET full_name=%s, username=%s WHERE user_id=%s", (user.full_name, user.username or "", uid))
-    if pending:
-        ref_code = pending[0]
-        ref_owner = get_user_by_ref(ref_code)
-        if ref_owner:
-            ref_uid = ref_owner[0]
-            if ref_uid != uid:
-                already = db_execute("SELECT referred_by FROM users WHERE user_id=%s", (uid,), fetch=True)
-                if already and already[0] is None:
-                    db_execute("UPDATE users SET referred_by=%s WHERE user_id=%s", (ref_uid, uid))
-                    db_execute("UPDATE users SET referrals_count=referrals_count+1, total_reward=total_reward+%s WHERE user_id=%s", (REFERRAL_REWARD, ref_uid))
-                    add_transaction(ref_uid, REFERRAL_REWARD, "referral", f"دعوت کاربر {user.full_name}")
-                    try: await context.bot.send_message(ref_uid, f"👤 کاربر {user.full_name} با لینک شما وارد شد!\n🎁 {REFERRAL_REWARD:,} میوپوینت به جایزه‌های شما اضافه شد.")
-                    except: pass
-        db_execute("DELETE FROM pending_refs WHERE user_id=%s", (uid,))
-    clear_state(uid)
-    await context.bot.send_message(uid, "✅ عضویت شما تایید شد. با تشکر!\n\nلطفا یک گزینه را انتخاب کنید:", reply_markup=main_kb(uid))
-
-async def start(update, context):
+# ==================== روتر متن ====================
+async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    args = context.args
-    user = update.effective_user
-    if args and not user_exists(uid):
-        ref_code = args[0]
-        db_execute("INSERT INTO pending_refs (user_id, ref_code) VALUES (%s, %s) ON CONFLICT (user_id) DO UPDATE SET ref_code = EXCLUDED.ref_code", (uid, ref_code))
-    not_joined = await check_membership(context, uid)
-    if not_joined:
-        text = "⚠️ برای استفاده از ربات، ابتدا باید در کانال‌های زیر عضو شوید:\n\n"
-        for ch in not_joined: text += f"📢 {ch['id']}\n"
-        text += "\nپس از عضویت، روی دکمه «✅ تلاش مجدد» بزنید."
-        await update.message.reply_text(text, reply_markup=join_kb(not_joined))
-        return
-    await process_start_logic(update, context, uid, user)
-async def menu_router(update, context):
-    text = update.message.text
-    uid = update.effective_user.id
-    not_joined = await check_membership(context, uid)
-    if not_joined:
-        txt = "⚠️ برای استفاده از ربات، ابتدا باید در کانال‌های زیر عضو شوید:\n\n"
-        for ch in not_joined: txt += f"📢 {ch['id']}\n"
-        txt += "\nپس از عضویت، روی دکمه «✅ تلاش مجدد» بزنید."
-        await update.message.reply_text(txt, reply_markup=join_kb(not_joined))
-        return
+    text = update.message.text.strip()
+    user = get_user(uid)
+    if not user: return
+
     state, data = get_state(uid)
-    if state == "ADMIN_REPLY": return await do_send_reply(update, context, uid, data)
-    if state == "WALLET_AMOUNT": return await do_wallet_amount(update, context, uid)
-    if state == "ADMIN_BROADCAST": return await do_broadcast(update, context, uid)
-    if state == "ADMIN_SET_PRICE_HIGH": return await do_set_price(update, context, uid, "price_high")
-    if state == "ADMIN_SET_PRICE_LOW": return await do_set_price(update, context, uid, "price_low")
-    if state == "SUPPORT_MESSAGE": return await do_support_message(update, context, uid)
-    if state == "BUY_AMOUNT": return await do_buy_amount(update, context, uid, data)
-    if state == "BUY_CARD": return await do_buy_card(update, context, uid, data)
-    if state == "WITHDRAW_AMOUNT": return await do_withdraw_amount(update, context, uid)
-    if state == "WITHDRAW_CARD": return await do_withdraw_card(update, context, uid, data)
-    if state == "ADMIN_SEARCH": return await do_search_user(update, context, uid)
-    if state == "ADMIN_MSG_USER": return await do_msg_user(update, context, uid, data)
-    if state == "ADMIN_CHARGE_USER": return await do_charge_user(update, context, uid, data)
-    if state == "ADMIN_DEDUCT_USER": return await do_deduct_user(update, context, uid, data)
-    if state == "ADMIN_BONUS_USER": return await do_bonus_user(update, context, uid, data)
-    if state == "ADMIN_NOTE_USER": return await do_note_user(update, context, uid, data)
-    if state == "ADMIN_REF_USER": return await do_add_ref_user(update, context, uid, data)
-    if state == "ADMIN_CHARGE_ALL": return await do_charge_all(update, context, uid)
-    if state == "ADMIN_BONUS_ALL": return await do_bonus_all(update, context, uid)
-    if state == "ADMIN_DEDUCT_BONUS_ALL": return await do_deduct_bonus_all(update, context, uid)
+
+    if state == "awaiting_charge_amount":
+        try:
+            amt = int(text)
+            if amt <= 0: raise ValueError
+        except:
+            await update.message.reply_text("لطفاً یک عدد معتبر (به تومان) وارد کنید:")
+            return
+        set_state(uid, "awaiting_charge_card", {"amount": amt})
+        await update.message.reply_text("✅ مبلغ ثبت شد. حالا لطفاً **عکس کارت بانکی** خود را ارسال کنید:")
+        return
+
+    if state == "awaiting_buy_amount":
+        try:
+            amount = float(text)
+            if amount <= 0: raise ValueError
+        except:
+            await update.message.reply_text("لطفاً یک عدد معتبر وارد کنید:")
+            return
+            
+        tier = data["tier"]
+        if tier == "high" and amount < 100:
+            await update.message.reply_text("❌ شما گزینه «بالای ۱۰۰ میلیون» را انتخاب کردید. عدد باید ۱۰۰ یا بیشتر باشد:")
+            return
+        if tier == "low" and amount >= 100:
+            await update.message.reply_text("❌ شما گزینه «پایین ۱۰۰ میلیون» را انتخاب کردید. عدد باید کمتر از ۱۰۰ باشد:")
+            return
+
+        rate = int(get_setting("price_high" if tier == "high" else "price_low"))
+        price = int(amount * rate)
+        
+        set_state(uid, "awaiting_buy_card", {"tier": tier, "amount": amount, "price": price})
+        await update.message.reply_text(f"مقدار: {amount} میلیون میو\nمبلغ: {price:,} تومان\n\nحالا لطفاً **شماره کارت میو** خود را وارد کنید:")
+        return
+
+    if state == "awaiting_buy_card":
+        card = text.replace(" ", "").strip()
+        price = data["price"]
+        amount = data["amount"]
+        
+        if user["wallet"] < price:
+            clear_state(uid)
+            await update.message.reply_text(f"❌ موجودی کیف پول شما کافی نیست.\nموجودی: {user['wallet']:,}\nنیاز: {price:,}", reply_markup=main_kb(is_admin(uid)))
+            return
+            
+        set_state(uid, "awaiting_payment", {"amount": amount, "price": price, "card": card})
+        await update.message.reply_text(f"شماره کارت میو: {card}\n\nجهت پرداخت روی دکمه زیر کلیک کنید:", reply_markup=pay_kb())
+        return
+
+    if state == "awaiting_support":
+        clear_state(uid)
+        await context.bot.send_message(ADMIN_ID, f"📞 پیام پشتیبانی\n👤 کاربر: {uid}\n💬 {text}")
+        await update.message.reply_text("✅ پیام ارسال شد.")
+        return
 
     if text == "🛒 خرید میو پوینت":
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("بالای 100 میلیون", callback_data="cat_high")], [InlineKeyboardButton("پایین 100 میلیون", callback_data="cat_low")]])
-        await update.message.reply_text("لطفا یک دسته را انتخاب کنید:", reply_markup=kb)
-    elif text == "💰 کیف پول":
-        bal = get_wallet(uid)
-        await update.message.reply_text(f"💰 موجودی کیف پول شما: {bal:,} میوپوینت", reply_markup=wallet_kb())
-    elif text == "📞 پشتیبانی":
-        set_state(uid, "SUPPORT_MESSAGE")
-        await update.message.reply_text("شما در حال تیکت به پشتیبانی هستید\nپیام خود را ارسال کنید:", reply_markup=cancel_kb())
-    elif text == "👥 دعوت دوستان":
-        get_wallet(uid)
-        user = get_user(uid)
-        ref_code = user[2]
-        ref_count = user[4]
-        total_reward = user[5]
-        link = f"https://t.me/{context.bot.username}?start={ref_code}"
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("💰 دریافت جایزه", callback_data="withdraw")]])
-        await update.message.reply_text(f"👥 دعوت دوستان\n\n🔗 کد اختصاصی شما:\n`{link}`\n\n📊 تعداد دعوت‌ها: {ref_count}\n🎁 جایزه هر دعوت: {REFERRAL_REWARD:,} میوپوینت\n💰 مجموع جایزه‌ها: {total_reward:,} میوپوینت\n⚠️ حداقل دریافت: {MIN_WITHDRAW:,} میوپوینت\n⚠️ حداقل دعوت: {MIN_REFERRALS}\n\nبرای دریافت جایزه از دکمه زیر استفاده کنید:", reply_markup=kb, parse_mode="Markdown")
-    elif text == "🤝 چطور اعتماد کنم":
-        await update.message.reply_text("ما یک چنل داریم که در آن رضایت‌ها گذاشته می‌شوند\nhttps://t.me/Meow_Point_Free\n\nبرای دیدن رضایت‌ها در چنل سرچ کنید #رضایت\nو اگر سوالی داشتید در پی وی بگید @Goooorba1234", reply_markup=main_kb(uid))
-    elif text == "📊 موجودی ما چقدره":
-        await update.message.reply_text("📊 موجودی ما چقدره؟\n\nموجودی ما تقریبا نامحدوده و هرچقدر بخواید می‌تونیم براتون جور کنیم.\nاما اگه مقداری که بخواید خیلی بالا باشه، یه کم طول می‌کشه تا براتون بزنیم.", reply_markup=main_kb(uid))
-    elif text == "📖 راهنما":
-        await update.message.reply_text("راهنمای خرید میوپوینت\n\nاول باید کیف پول را شارژ کنید\nوارد بخش کیف پول شوید و آن را شارژ کنید\nبعد از شارژ کردن به بخش خرید میو پوینت بروید\n\nاگر سوالی داشتید پی وی بگید @Goooorba1234", reply_markup=main_kb(uid))
-    elif text == "🔐 پنل ادمین" and is_admin(uid):
-        await update.message.reply_text("🔐 پنل ادمین\n\nلطفا یک گزینه را انتخاب کنید:", reply_markup=admin_kb())
-    elif text == "👥 لیست کاربران" and is_admin(uid):
-        await show_users_page(update, context, 0)
-    elif text == "💰 شارژ همه کاربران" and is_admin(uid):
-        set_state(uid, "ADMIN_CHARGE_ALL")
-        await update.message.reply_text("💰 مقدار شارژ برای همه کاربران رو وارد کن:", reply_markup=cancel_kb())
-    elif text == "🎁 جایزه همه کاربران" and is_admin(uid):
-        set_state(uid, "ADMIN_BONUS_ALL")
-        await update.message.reply_text("🎁 مقدار جایزه رفرال برای همه کاربران رو وارد کن:", reply_markup=cancel_kb())
-    elif text == "💸 کسر جایزه از همه کاربران" and is_admin(uid):
-        set_state(uid, "ADMIN_DEDUCT_BONUS_ALL")
-        await update.message.reply_text("💸 مقدار کسر جایزه برای همه کاربران رو وارد کن:", reply_markup=cancel_kb())
-    elif text == "💳 شارژ کیف پول":
-        set_state(uid, "WALLET_AMOUNT")
-        await update.message.reply_text(f"شما در حال کارت به کارت هستید\nشماره کارت: {CARD_NUMBER}\nبنام {CARD_NAME}\n\nلطفا مبلغ پرداخت را وارد کنید:")
-    elif text == "🔙 بازگشت":
         clear_state(uid)
-        await update.message.reply_text("به منوی اصلی بازگشتید 👇", reply_markup=main_kb(uid))
-    elif text == "📢 پیام همگانی" and is_admin(uid):
-        set_state(uid, "ADMIN_BROADCAST")
-        await update.message.reply_text("متن پیام همگانی را وارد کنید:", reply_markup=cancel_kb())
-    elif text == "💵 قیمت بالای 100" and is_admin(uid):
-        set_state(uid, "ADMIN_SET_PRICE_HIGH")
-        await update.message.reply_text(f"قیمت فعلی بالای 100: {get_price_high():,} تومان\n\nقیمت جدید:", reply_markup=cancel_kb())
-    elif text == "💵 قیمت پایین 100" and is_admin(uid):
-        set_state(uid, "ADMIN_SET_PRICE_LOW")
-        await update.message.reply_text(f"قیمت فعلی پایین 100: {get_price_low():,} تومان\n\nقیمت جدید:", reply_markup=cancel_kb())
-    else:
-        await update.message.reply_text("لطفا از دکمه‌ها استفاده کنید:", reply_markup=main_kb(uid))
-async def show_users_page(update, context, page):
-    total = get_users_count()
-    users = get_users_page(page)
-    total_pages = max(1, (total + USERS_PER_PAGE - 1) // USERS_PER_PAGE)
-    text = f"👥 لیست کاربران ({total} کاربر)\nصفحه {page+1} از {total_pages}\n\n"
-    buttons = []
-    for u in users:
-        uid_u, full_name, username, wallet = u
-        name = full_name if full_name and full_name.strip() else f"کاربر {uid_u}"
-        buttons.append([InlineKeyboardButton(f"{name} - {wallet:,}", callback_data=f"um_view_{uid_u}")])
-    nav = []
-    if page > 0: nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"users_page_{page-1}"))
-    if page < total_pages - 1: nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"users_page_{page+1}"))
-    if nav: buttons.append(nav)
-    buttons.append([InlineKeyboardButton("🔍 سرچ", callback_data="users_search")])
-    kb = InlineKeyboardMarkup(buttons)
-    if update.message: await update.message.reply_text(text, reply_markup=kb)
-    else: await update.callback_query.edit_message_text(text, reply_markup=kb)
+        await update.message.reply_text("سطح خرید خود را انتخاب کنید:", reply_markup=tier_kb())
+        return
+    if text == "💰 کیف پول":
+        clear_state(uid)
+        await update.message.reply_text(f"💰 موجودی: {user['wallet']:,} تومان", reply_markup=wallet_kb())
+        return
+    if text == "💳 شارژ کیف پول":
+        set_state(uid, "awaiting_charge_amount")
+        await update.message.reply_text("لطفاً مبلغ مورد نظر (به تومان) را وارد کنید:")
+        return
+    if text == "📞 پشتیبانی":
+        set_state(uid, "awaiting_support")
+        await update.message.reply_text("پیام خود را بنویسید:")
+        return
+    if text == "🔙 بازگشت":
+        clear_state(uid)
+        await update.message.reply_text("منوی اصلی:", reply_markup=main_kb(is_admin(uid)))
+        return
 
-async def do_search_user(update, context, uid):
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    query = update.message.text.strip()
-    results = search_users(query)
-    clear_state(uid)
-    if not results: return await update.message.reply_text("❌ کاربری پیدا نشد.", reply_markup=admin_kb())
-    text = f"🔍 نتایج سرچ ({len(results)} کاربر):\n\n"
-    buttons = []
-    for u in results:
-        uid_u, full_name, username, wallet = u
-        name = full_name if full_name and full_name.strip() else f"کاربر {uid_u}"
-        buttons.append([InlineKeyboardButton(f"{name} - {wallet:,}", callback_data=f"um_view_{uid_u}")])
-    kb = InlineKeyboardMarkup(buttons)
-    await update.message.reply_text(text, reply_markup=kb)
-    await update.message.reply_text("برای بازگشت:", reply_markup=admin_kb())
+# ==================== روتر عکس (شارژ با رسید) ====================
+async def photo_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    state, data = get_state(uid)
 
-async def do_msg_user(update, context, uid, data):
-    target_uid = int(data)
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    text = update.message.text
-    try:
-        await context.bot.send_message(target_uid, f"📢 پیام از ادمین:\n\n{text}", reply_markup=main_kb(target_uid))
-        await update.message.reply_text(f"✅ پیام به کاربر {target_uid} ارسال شد.", reply_markup=admin_kb())
-    except Exception as e: await update.message.reply_text(f"❌ خطا: {e}", reply_markup=admin_kb())
-    clear_state(uid)
+    if state == "awaiting_charge_card":
+        set_state(uid, "awaiting_charge_receipt", {"amount": data["amount"], "card_photo": update.message.photo[-1].file_id})
+        await update.message.reply_text("✅ عکس کارت دریافت شد. حالا لطفاً **عکس رسید پرداخت** را ارسال کنید:")
+        return
 
-async def do_charge_user(update, context, uid, data):
-    target_uid = int(data)
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    try:
-        amount = int(fa_to_en(update.message.text.strip()).replace(",", ""))
-        if amount <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    new_bal = add_wallet(target_uid, amount, f"شارژ دستی توسط ادمین")
-    clear_state(uid)
-    await update.message.reply_text(f"✅ {amount:,} به کاربر {target_uid} اضافه شد.\nموجودی: {new_bal:,}", reply_markup=admin_kb())
-    try: await context.bot.send_message(target_uid, f"🎁 {amount:,} میوپوینت به کیف پول شما اضافه شد!\nموجودی جدید: {new_bal:,}", reply_markup=main_kb(target_uid))
-    except: pass
+    if state == "awaiting_charge_receipt":
+        receipt_file = update.message.photo[-1].file_id
+        card_file = data["card_photo"]
+        amt = data["amount"]
+        
+        row = db("INSERT INTO pending_charges (user_id, amount, card_photo, receipt_photo) VALUES (%s, %s, %s, %s) RETURNING id", (uid, amt, card_file, receipt_file), one=True)
+        charge_id = row["id"]
+        clear_state(uid)
+        await update.message.reply_text("✅ رسید شما ثبت شد و برای بررسی به ادمین ارسال شد.")
+        
+        user = get_user(uid)
+        await context.bot.send_photo(ADMIN_ID, photo=card_file, caption=f"💳 کارت - شارژ #{charge_id}\n👤 کاربر: {uid}\n💰 مبلغ درخواستی: {amt:,} تومان")
+        await context.bot.send_photo(ADMIN_ID, photo=receipt_file, caption=f"🧾 رسید - شارژ #{charge_id}\nلطفاً تایید یا رد کنید:", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ تایید", callback_data=f"ch_ok:{charge_id}"), InlineKeyboardButton("❌ رد", callback_data=f"ch_no:{charge_id}")]
+        ]))
+        return
 
-async def do_deduct_user(update, context, uid, data):
-    target_uid = int(data)
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    try:
-        amount = int(fa_to_en(update.message.text.strip()).replace(",", ""))
-        if amount <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    new_bal = add_wallet(target_uid, -amount, f"کسر دستی توسط ادمین")
-    clear_state(uid)
-    await update.message.reply_text(f"✅ {amount:,} از کاربر {target_uid} کسر شد.\nموجودی: {new_bal:,}", reply_markup=admin_kb())
-    try: await context.bot.send_message(target_uid, f"⚠️ {amount:,} میوپوینت از کیف پول شما کسر شد.\nموجودی: {new_bal:,}", reply_markup=main_kb(target_uid))
-    except: pass
+# ==================== روتر دکمه‌های شیشه‌ای ====================
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = q.from_user.id
+    data = q.data
 
-async def do_bonus_user(update, context, uid, data):
-    target_uid = int(data)
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    try:
-        amount = int(fa_to_en(update.message.text.strip()).replace(",", ""))
-        if amount <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    db_execute("UPDATE users SET total_reward = total_reward + %s WHERE user_id=%s", (amount, target_uid))
-    add_transaction(target_uid, amount, "bonus", "جایزه دستی از ادمین")
-    clear_state(uid)
-    await update.message.reply_text(f"✅ {amount:,} به جایزه‌های کاربر {target_uid} اضافه شد.", reply_markup=admin_kb())
+    # --- دکمه‌های خرید ---
+    if data.startswith("tier:"):
+        set_state(uid, "awaiting_buy_amount", {"tier": data.split(":")[1]})
+        await q.message.reply_text("مقداری که می‌خواهید (به میلیون) را وارد کنید:")
+        return
+        
+    if data == "pay_wallet":
+        state, sdata = get_state(uid)
+        if state != "awaiting_payment": return
+        user = get_user(uid)
+        if user["wallet"] < sdata["price"]:
+            await q.message.reply_text("❌ موجودی کافی نیست.")
+            return
+            
+        db("UPDATE users SET wallet = wallet - %s WHERE user_id = %s", (sdata["price"], uid))
+        add_tx(uid, "purchase", -sdata["price"], f"خرید {sdata['amount']} میلیون")
+        order = db("INSERT INTO orders (user_id, amount, price, card_number) VALUES (%s, %s, %s, %s) RETURNING id", (uid, sdata["amount"], sdata["price"], sdata["card"]), one=True)
+        clear_state(uid)
+        
+        await q.message.reply_text("✅ پرداخت از کیف پول انجام شد. در انتظار تایید...")
+        await context.bot.send_message(ADMIN_ID, f"🛒 سفارش #{order['id']}\n👤 {uid}\n📦 {sdata['amount']} میلیون\n💰 {sdata['price']:,} تومان\n💳 کارت: {sdata['card']}", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ واریز شد", callback_data=f"ord_ok:{order['id']}")],
+            [InlineKeyboardButton("⚠️ اطلاعات اشتباه", callback_data=f"ord_err:{order['id']}")]
+        ]))
+        return
 
-async def do_add_ref_user(update, context, uid, data):
-    target_uid = int(data)
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    try:
-        count = int(fa_to_en(update.message.text.strip()).replace(",", ""))
-        if count <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    db_execute("UPDATE users SET referrals_count = referrals_count + %s WHERE user_id=%s", (count, target_uid))
-    clear_state(uid)
-    await update.message.reply_text(f"✅ {count} رفرال به کاربر {target_uid} اضافه شد.", reply_markup=admin_kb())
+    if data == "cancel":
+        clear_state(uid)
+        await q.message.reply_text("لغو شد.", reply_markup=main_kb(is_admin(uid)))
+        return
 
-async def do_note_user(update, context, uid, data):
-    target_uid = int(data)
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    note = update.message.text
-    db_execute("UPDATE users SET notes=%s WHERE user_id=%s", (note, target_uid))
-    clear_state(uid)
-    await update.message.reply_text(f"✅ یادداشت ذخیره شد.", reply_markup=admin_kb())
-
-async def do_charge_all(update, context, uid):
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    try:
-        amount = int(fa_to_en(update.message.text.strip()).replace(",", ""))
-        if amount <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    users = get_all_users()
-    await update.message.reply_text(f"⏳ در حال شارژ {len(users)} کاربر...")
-    success = 0
-    for u in users:
-        try:
-            db_execute("UPDATE users SET wallet = wallet + %s WHERE user_id=%s", (amount, u))
-            db_execute("INSERT INTO transactions (user_id, amount, type, description) VALUES (%s, %s, %s, %s)", (u, amount, "add", "شارژ همگانی از ادمین"))
-            success += 1
+    # --- دکمه‌های تایید/رد شارژ ---
+    if data.startswith("ch_ok:"):
+        cid = data.split(":")[1]
+        row = db("SELECT * FROM pending_charges WHERE id = %s AND status = 'pending'", (cid,), one=True)
+        if not row: return
+        db("UPDATE pending_charges SET status = 'approved' WHERE id = %s", (cid,))
+        db("UPDATE users SET wallet = wallet + %s WHERE user_id = %s", (row["amount"], row["user_id"]))
+        add_tx(row["user_id"], "charge", row["amount"], "تایید رسید شارژ")
+        await q.message.edit_caption(caption=f"{q.message.caption}\n\n✅ تایید شد.")
+        try: await context.bot.send_message(row["user_id"], f"✅ شارژ شما به مبلغ {row['amount']:,} تومان تایید شد.")
         except: pass
-    clear_state(uid)
-    await update.message.reply_text(f"✅ {amount:,} میوپوینت به {success} کاربر اضافه شد.", reply_markup=admin_kb())
+        return
+        
+    if data.startswith("ch_no:"):
+        cid = data.split(":")[1]
+        db("UPDATE pending_charges SET status = 'rejected' WHERE id = %s", (cid,))
+        await q.message.edit_caption(caption=f"{q.message.caption}\n\n❌ رد شد.")
+        return
 
-async def do_bonus_all(update, context, uid):
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    try:
-        amount = int(fa_to_en(update.message.text.strip()).replace(",", ""))
-        if amount <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    users = get_all_users()
-    await update.message.reply_text(f"⏳ در حال افزودن جایزه به {len(users)} کاربر...")
-    success = 0
-    for u in users:
-        try:
-            db_execute("UPDATE users SET total_reward = total_reward + %s WHERE user_id=%s", (amount, u))
-            db_execute("INSERT INTO transactions (user_id, amount, type, description) VALUES (%s, %s, %s, %s)", (u, amount, "bonus", "جایزه همگانی از ادمین"))
-            success += 1
-        except: pass
-    clear_state(uid)
-    await update.message.reply_text(f"✅ {amount:,} میوپوینت به جایزه‌های {success} کاربر اضافه شد.", reply_markup=admin_kb())
-
-async def do_deduct_bonus_all(update, context, uid):
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    try:
-        amount = int(fa_to_en(update.message.text.strip()).replace(",", ""))
-        if amount <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    users = get_all_users()
-    await update.message.reply_text(f"⏳ در حال کسر جایزه از {len(users)} کاربر...")
-    success = 0
-    for u in users:
-        try:
-            db_execute("UPDATE users SET total_reward = GREATEST(total_reward - %s, 0) WHERE user_id=%s", (amount, u))
-            db_execute("INSERT INTO transactions (user_id, amount, type, description) VALUES (%s, %s, %s, %s)", (u, -amount, "sub", "کسر جایزه همگانی از ادمین"))
-            success += 1
-        except: pass
-    clear_state(uid)
-    await update.message.reply_text(f"✅ {amount:,} میوپوینت از جایزه‌های {success} کاربر کسر شد.", reply_markup=admin_kb())
-
-async def do_withdraw_amount(update, context, uid):
-    text = fa_to_en(update.message.text.strip()).replace(",", "").replace("،", "")
-    user = get_user(uid)
-    total_reward = user[5]
-    try:
-        amount = int(text)
-        if amount < MIN_WITHDRAW: return await update.message.reply_text(f"لطفا مقدار بالای {MIN_WITHDRAW:,} وارد کنید.")
-        if amount > total_reward: return await update.message.reply_text(f"❌ مقدار درخواست از مجموع جایزه‌های شما ({total_reward:,}) بیشتره.")
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    set_state(uid, "WITHDRAW_CARD", str(amount))
-    await update.message.reply_text("لطفا شماره کارت خود را وارد کنید:")
-
-async def do_withdraw_card(update, context, uid, data):
-    card = update.message.text.strip()
-    amount = int(data)
-    user = get_user(uid)
-    ref_count = user[4]
-    db_execute("UPDATE users SET referrals_count = GREATEST(referrals_count - %s, 0), total_reward = GREATEST(total_reward - %s, 0) WHERE user_id=%s", (MIN_REFERRALS, amount, uid))
-    db_execute("INSERT INTO transactions (user_id, amount, type, description) VALUES (%s, %s, %s, %s)", (uid, -amount, "sub", "دریافت جایزه دعوت"))
-    db_execute("INSERT INTO withdraw_requests (user_id, amount, card) VALUES (%s, %s, %s)", (uid, amount, card))
-    r = db_execute("SELECT id FROM withdraw_requests WHERE user_id=%s ORDER BY id DESC LIMIT 1", (uid,), fetch=True)
-    req_id = r[0]
-    clear_state(uid)
-    await update.message.reply_text("✅ درخواست شما ثبت شد.", reply_markup=main_kb(uid))
-    admin_text = f"💰 درخواست دریافت جایزه\n\n🆔 آیدی: {uid}\n👤 نام: {update.effective_user.full_name}\n🔗 یوزرنیم: @{update.effective_user.username if update.effective_user.username else 'ندارد'}\n👥 تعداد دعوت قبل: {ref_count}\n💵 مقدار: {amount:,} میوپوینت\n💳 کارت: {card}"
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ واریز شد", callback_data=f"paid_{req_id}_{uid}")]])
-    try: await context.bot.send_message(ADMIN_ID, admin_text, reply_markup=kb)
-    except Exception as e: logging.error(e)
-
-async def do_broadcast(update, context, uid):
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    text = update.message.text
-    users = get_all_users()
-    sent, failed = 0, 0
-    await update.message.reply_text(f"در حال ارسال به {len(users)} کاربر...")
-    for u in users:
-        try:
-            await context.bot.send_message(u, f"📢 اطلاعیه:\n\n{text}")
-            sent += 1
-        except: failed += 1
-    clear_state(uid)
-    await update.message.reply_text(f"✅ ارسال شد به {sent}\n❌ ناموفق: {failed}", reply_markup=admin_kb())
-
-async def do_set_price(update, context, uid, key):
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("لغو شد.", reply_markup=admin_kb())
-    try:
-        val = int(fa_to_en(update.message.text.strip()).replace(",", ""))
-        if val <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    set_setting(key, val)
-    clear_state(uid)
-    title = "بالای 100" if key == "price_high" else "پایین 100"
-    await update.message.reply_text(f"✅ قیمت {title} به {val:,} تومان تغییر کرد.", reply_markup=admin_kb())
-
-async def do_support_message(update, context, uid):
-    if update.message.text == "🔙 بازگشت": clear_state(uid); return await update.message.reply_text("به منوی اصلی بازگشتید 👇", reply_markup=main_kb(uid))
-    user = update.effective_user
-    text = update.message.text
-    admin_text = f"💬 تیکت جدید\n\n🆔 آیدی: {uid}\n👤 نام: {user.full_name}\n🔗 یوزرنیم: @{user.username if user.username else 'ندارد'}\n\n📝 پیام:\n{text}"
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("↩️ پاسخ", callback_data=f"reply_{uid}")]])
-    try: await context.bot.send_message(ADMIN_ID, admin_text, reply_markup=kb)
-    except Exception as e: logging.error(e)
-    clear_state(uid)
-    await update.message.reply_text("✅ پیام شما ارسال شد.", reply_markup=main_kb(uid))
-
-async def do_send_reply(update, context, uid, data):
-    target_uid = int(data)
-    text = update.message.text
-    try:
-        await context.bot.send_message(target_uid, f"📩 پاسخ پشتیبانی:\n\n{text}", reply_markup=main_kb(target_uid))
-        await update.message.reply_text(f"✅ پاسخ ارسال شد.", reply_markup=main_kb(uid))
-    except Exception as e: await update.message.reply_text(f"❌ خطا: {e}")
-    clear_state(uid)
-
-async def do_buy_amount(update, context, uid, cat):
-    text = fa_to_en(update.message.text.strip())
-    try:
-        amount = float(text)
-        if amount <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    threshold = get_threshold()
-    if cat == "high" and amount < threshold: return await update.message.reply_text(f"لطفا مقدار بالای {threshold} میلیون وارد کنید.")
-    if cat == "low" and amount >= threshold: return await update.message.reply_text(f"لطفا مقدار پایین {threshold} میلیون وارد کنید.")
-    price = get_price_high() if cat == "high" else get_price_low()
-    total = int(amount * price)
-    set_state(uid, "BUY_CARD", f"{amount}|{total}")
-    await update.message.reply_text(f"✅ مقدار: {amount:g} میلیون\n💵 قیمت هر میلیون: {price:,} تومان\n💰 مبلغ کل: {total:,} تومان\n\nلطفا شماره کارت میویی خود را وارد کنید:")
-
-async def do_buy_card(update, context, uid, data):
-    card = update.message.text.strip()
-    parts = data.split("|")
-    amount = float(parts[0])
-    total = int(parts[1])
-    set_state(uid, "BUY_PAY", f"{card}|{amount}|{total}")
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("💳 پرداخت با کیف پول", callback_data="pay_wallet")]])
-    await update.message.reply_text(f"شماره کارت شما ثبت شد: {card}\nمبلغ قابل پرداخت: {total:,} تومان\n\nبرای پرداخت روی دکمه زیر بزنید:", reply_markup=kb)
-
-async def do_wallet_amount(update, context, uid):
-    text = fa_to_en(update.message.text.strip()).replace(",", "").replace("،", "")
-    try:
-        amount = int(text)
-        if amount <= 0: raise ValueError
-    except: return await update.message.reply_text("لطفا یک عدد معتبر وارد کنید.")
-    set_state(uid, "WALLET_CARD", str(amount))
-    await update.message.reply_text("برای اینکه فیشینگ اتفاق نیفته، اول عکس از کارتی که باهاش پرداخت می‌کنید را بفرستید.\n⚠️ توجه: اطلاعاتی مثل CVV2 نیاز نیست و فقط اسم و شماره کارت کافیه.")
-
-async def on_callback(update, context):
-    query = update.callback_query
-    data = query.data
-    uid = query.from_user.id
-
-    if data == "check_join":
-        await query.answer()
-        not_joined = await check_membership(context, uid)
-        if not_joined: await query.edit_message_text("⚠️ هنوز عضو نشدی!", reply_markup=join_kb(not_joined))
-        else:
-            await process_start_logic(update, context, uid, query.from_user)
-            try: await query.delete()
+    # --- دکمه‌های تایید/رد سفارش ---
+    if data.startswith("ord_ok:"):
+        oid = data.split(":")[1]
+        order = db("SELECT * FROM orders WHERE id = %s", (oid,), one=True)
+        if not order: return
+        
+        await q.message.edit_text(f"{q.message.text}\n\n⏳ در حال ارسال خودکار به ربات میو...")
+        
+        success, msg = await auto_meow_transfer(order["amount"], order["card_number"])
+        
+        if success:
+            db("UPDATE orders SET status = 'completed' WHERE id = %s", (oid,))
+            await q.message.edit_text(f"{q.message.text}\n\n✅ {msg}")
+            try: await context.bot.send_message(order["user_id"], f"🎉 سفارش شما تایید شد!\n{msg}")
             except: pass
-    elif data.startswith("users_page_"):
-        await query.answer()
-        if not is_admin(uid): return
-        page = int(data.replace("users_page_", ""))
-        await show_users_page(update, context, page)
-    elif data == "users_search":
-        await query.answer()
-        if not is_admin(uid): return
-        set_state(uid, "ADMIN_SEARCH")
-        await query.message.reply_text("🔍 اسم یا آیدی یا یوزرنیم کاربر رو وارد کن:", reply_markup=cancel_kb())
-    elif data.startswith("um_view_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_view_", ""))
-        user = get_user(target_uid)
-        if not user: return await query.message.reply_text("❌ کاربر پیدا نشد.")
-        uid_u, wallet, ref_code, referred_by, ref_count, total_reward, full_name, username, joined_at, notes = user
-        name_display = full_name if full_name and full_name.strip() else f"کاربر {uid_u}"
-        text = f"👤 اطلاعات کاربر\n\n🆔 آیدی: {uid_u}\n👤 نام: {name_display}\n🔗 یوزرنیم: @{username if username else 'ندارد'}\n💰 موجودی: {wallet:,} میوپوینت\n🎁 جایزه دعوت: {total_reward:,}\n👥 تعداد دعوت: {ref_count}\n📅 تاریخ عضویت: {joined_at}\n\nگزینه‌ها:"
-        await query.message.reply_text(text, reply_markup=user_manage_kb(target_uid))
-    elif data.startswith("um_charge_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_charge_", ""))
-        set_state(uid, "ADMIN_CHARGE_USER", str(target_uid))
-        await query.message.reply_text(f"💰 مقدار شارژ برای کاربر {target_uid}:", reply_markup=cancel_kb())
-    elif data.startswith("um_deduct_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_deduct_", ""))
-        set_state(uid, "ADMIN_DEDUCT_USER", str(target_uid))
-        await query.message.reply_text(f"💸 مقدار کسر از کاربر {target_uid}:", reply_markup=cancel_kb())
-    elif data.startswith("um_ref_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_ref_", ""))
-        set_state(uid, "ADMIN_REF_USER", str(target_uid))
-        await query.message.reply_text(f"👥 تعداد رفرال برای کاربر {target_uid}:", reply_markup=cancel_kb())
-    elif data.startswith("um_msg_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_msg_", ""))
-        set_state(uid, "ADMIN_MSG_USER", str(target_uid))
-        await query.message.reply_text(f"📢 متن پیام برای کاربر {target_uid}:", reply_markup=cancel_kb())
-    elif data.startswith("um_bonus_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_bonus_", ""))
-        set_state(uid, "ADMIN_BONUS_USER", str(target_uid))
-        await query.message.reply_text(f"🎁 مقدار جایزه دعوت برای کاربر {target_uid}:", reply_markup=cancel_kb())
-    elif data.startswith("um_note_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_note_", ""))
-        set_state(uid, "ADMIN_NOTE_USER", str(target_uid))
-        await query.message.reply_text(f"📝 یادداشت برای کاربر {target_uid}:", reply_markup=cancel_kb())
-    elif data.startswith("um_info_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_info_", ""))
-        user = get_user(target_uid)
-        if not user: return
-        uid_u, wallet, ref_code, referred_by, ref_count, total_reward, full_name, username, joined_at, notes = user
-        await query.message.reply_text(f"📊 اطلاعات کامل کاربر\n\n🆔 آیدی: {uid_u}\n👤 نام: {full_name or 'ندارد'}\n🔗 یوزرنیم: @{username if username else 'ندارد'}\n💰 موجودی: {wallet:,}\n🎁 جایزه دعوت: {total_reward:,}\n👥 تعداد دعوت: {ref_count}\n🔗 کد معرف: {ref_code}\n👤 معرف: {referred_by}\n📅 عضویت: {joined_at}\n📝 یادداشت: {notes or 'ندارد'}")
-    elif data.startswith("um_orders_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_orders_", ""))
-        rows = db_execute_all("SELECT amount, type, description, created_at FROM transactions WHERE user_id=%s ORDER BY id DESC LIMIT 20", (target_uid,))
-        if not rows: return await query.message.reply_text("📜 سفارشی ثبت نشده.")
-        text = f"📜 آخرین تراکنش‌های کاربر {target_uid}:\n\n"
-        for r in rows: text += f"• {r[1]} | {r[0]:,} | {r[2]} | {r[3]}\n"
-        await query.message.reply_text(text)
-    elif data.startswith("um_history_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_history_", ""))
-        rows = db_execute_all("SELECT amount, type, description, created_at FROM transactions WHERE user_id=%s ORDER BY id DESC LIMIT 30", (target_uid,))
-        if not rows: return await query.message.reply_text("📊 تراکنشی ثبت نشده.")
-        text = f"📊 تاریخچه تراکنش‌های کاربر {target_uid}:\n\n"
-        for r in rows: text += f"• {r[3]} | {r[1]} | {r[0]:,} | {r[2]}\n"
-        await query.message.reply_text(text)
-    elif data.startswith("um_delete_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("um_delete_", ""))
-        db_execute("DELETE FROM users WHERE user_id=%s", (target_uid,))
-        db_execute("DELETE FROM states WHERE user_id=%s", (target_uid,))
-        db_execute("DELETE FROM transactions WHERE user_id=%s", (target_uid,))
-        db_execute("DELETE FROM pending_refs WHERE user_id=%s", (target_uid,))
-        await query.message.reply_text(f"🗑 کاربر {target_uid} حذف شد.")
-    elif data == "cat_high":
-        await query.answer()
-        set_state(uid, "BUY_AMOUNT", "high")
-        await query.edit_message_text("شما «بالای 100 میلیون» را انتخاب کردید.\nحالا مقدار را به میلیون وارد کنید:")
-    elif data == "cat_low":
-        await query.answer()
-        set_state(uid, "BUY_AMOUNT", "low")
-        await query.edit_message_text("شما «پایین 100 میلیون» را انتخاب کردید.\nحالا مقدار را به میلیون وارد کنید:")
-    elif data == "pay_wallet":
-        await query.answer()
-        await do_pay_wallet(query, context, uid)
-    elif data == "withdraw":
-        await query.answer()
-        get_wallet(uid)
-        user = get_user(uid)
-        ref_count = user[4]
-        if ref_count < MIN_REFERRALS: return await query.message.reply_text(f"❌ رفرال‌ها کم هستند.\nشما {ref_count} دعوت دارید. حداقل {MIN_REFERRALS} دعوت لازم است.")
-        set_state(uid, "WITHDRAW_AMOUNT")
-        await query.message.reply_text(f"مقدار درخواست را وارد کنید:\n(حداقل {MIN_WITHDRAW:,} میوپوینت)")
-    elif data.startswith("deliver_"):
-        await query.answer()
-        if not is_admin(uid): return await query.answer("فقط ادمین", show_alert=True)
-        target_uid = int(data.replace("deliver_", ""))
-        try:
-            await context.bot.send_message(target_uid, "✅ میو پوینت شما واریز شد!\n\nاز خرید شما متشکریم. 🌸")
-            await query.edit_message_reply_markup(reply_markup=None)
-            await query.message.reply_text(f"✅ پیام واریز به کاربر {target_uid} ارسال شد.")
-        except Exception as e: await query.message.reply_text(f"❌ خطا: {e}")
-    elif data.startswith("paid_"):
-        await query.answer()
-        if not is_admin(uid): return
-        parts = data.replace("paid_", "").split("_")
-        req_id = int(parts[0])
-        target_uid = int(parts[1])
-        r = db_execute("SELECT amount FROM withdraw_requests WHERE id=%s", (req_id,), fetch=True)
-        if r:
-            amount = r[0]
-            try:
-                await context.bot.send_message(target_uid, f"✅ جایزه {amount:,} میوپوینت شما واریز شد!")
-                await query.edit_message_reply_markup(reply_markup=None)
-                await query.message.reply_text(f"✅ پیام به کاربر {target_uid} ارسال شد.")
-            except Exception as e: logging.error(e)
-    elif data.startswith("reply_"):
-        await query.answer()
-        if not is_admin(uid): return
-        target_uid = int(data.replace("reply_", ""))
-        set_state(uid, "ADMIN_REPLY", str(target_uid))
-        await query.message.reply_text(f"✍️ پاسخ خود را بنویسید:")
-    elif data.startswith("charge_ok_"):
-        await do_charge(query, context, data, True)
-    elif data.startswith("charge_no_"):
-        await do_charge(query, context, data, False)
-    else:
-        await query.answer()
-
-async def do_pay_wallet(query, context, uid):
-    state, data = get_state(uid)
-    if state != "BUY_PAY": return await query.edit_message_text("❌ خطا: لطفا دوباره از ابتدا تلاش کنید.")
-    parts = data.split("|")
-    card, amount, total = parts[0], float(parts[1]), int(parts[2])
-    bal = get_wallet(uid)
-    if bal < total:
-        await query.edit_message_text(f"❌ موجودی کافی نمیباشد.\nموجودی: {bal:,}\nمبلغ لازم: {total:,}")
-        clear_state(uid)
+        else:
+            db("UPDATE orders SET status = 'failed' WHERE id = %s", (oid,))
+            db("UPDATE users SET wallet = wallet + %s WHERE user_id = %s", (order["price"], order["user_id"]))
+            add_tx(order["user_id"], "refund", order["price"], f"بازگشت وجه")
+            await q.message.edit_text(f"{q.message.text}\n\n❌ {msg}\n💰 مبلغ برگشت داده شد.")
+            try: await context.bot.send_message(order["user_id"], f"❌ واریز انجام نشد. مبلغ به کیف پول شما بازگشت.")
+            except: pass
         return
-    new_bal = add_wallet(uid, -total, f"خرید {amount:g} میلیون میو")
-    admin_text = f"🛒 سفارش جدید\n\n🆔 آیدی: {uid}\n👤 نام: {query.from_user.full_name}\n💳 کارت میویی: {card}\n📊 مقدار: {amount:g} میلیون\n💰 مبلغ: {total:,} تومان\n💼 موجودی: {new_bal:,}"
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ واریز شد", callback_data=f"deliver_{uid}")]])
-    try: await context.bot.send_message(ADMIN_ID, admin_text, reply_markup=kb)
-    except Exception as e: logging.error(e)
-    await query.edit_message_text(f"✅ پرداخت انجام شد.\nمبلغ {total:,} از کیف پول کسر شد.\nموجودی جدید: {new_bal:,}\n\nسفارش ثبت شد.")
-    await context.bot.send_message(uid, "به منوی اصلی بازگشتید 👇", reply_markup=main_kb(uid))
-    clear_state(uid)
-
-async def do_charge(query, context, data, approve):
-    if approve: charge_id = int(data.replace("charge_ok_", ""))
-    else: charge_id = int(data.replace("charge_no_", ""))
-    row = db_execute("SELECT user_id, amount, card_photo_id, status FROM pending_charges WHERE id=%s", (charge_id,), fetch=True)
-    if not row: return await query.answer("یافت نشد.", show_alert=True)
-    uid, amount, card_photo_id, status = row
-    if status != "pending": return await query.answer("قبلا پردازش شده.", show_alert=True)
-    if approve:
-        add_wallet(uid, amount, "شارژ کیف پول")
-        db_execute("UPDATE pending_charges SET status='approved' WHERE id=%s", (charge_id,))
-        await query.edit_message_caption(f"✅ تایید شد — {amount:,} به کاربر {uid} اضافه شد.")
-        try: await context.bot.send_message(uid, f"✅ کیف پول شما به مبلغ {amount:,} شارژ شد.", reply_markup=main_kb(uid))
+        
+    if data.startswith("ord_err:"):
+        oid = data.split(":")[1]
+        order = db("SELECT * FROM orders WHERE id = %s", (oid,), one=True)
+        db("UPDATE orders SET status = 'error' WHERE id = %s", (oid,))
+        db("UPDATE users SET wallet = wallet + %s WHERE user_id = %s", (order["price"], order["user_id"]))
+        add_tx(order["user_id"], "refund", order["price"], f"بازگشت وجه اطلاعات اشتباه")
+        await q.message.edit_text(f"{q.message.text}\n\n⚠️ مبلغ به کاربر بازگشت.")
+        try: await context.bot.send_message(order["user_id"], "⚠️ شماره کارت میو اشتباه است. مبلغ بازگشت.")
         except: pass
-    else:
-        db_execute("UPDATE pending_charges SET status='rejected' WHERE id=%s", (charge_id,))
-        await query.edit_message_caption(f"❌ رد شد — درخواست شارژ کاربر {uid} رد شد.")
-        try: await context.bot.send_message(uid, "❌ رسید شما تایید نشد.", reply_markup=main_kb(uid))
-        except: pass
-
-async def on_photo(update, context):
-    uid = update.effective_user.id
-    state, data = get_state(uid)
-    photo_id = update.message.photo[-1].file_id
-    if state == "WALLET_CARD":
-        set_state(uid, "WALLET_PHOTO", f"{data}|{photo_id}")
-        return await update.message.reply_text("✅ عکس کارت دریافت شد.\n\nحالا لطفا عکس رسید تراکنش را ارسال کنید:")
-    if state == "WALLET_PHOTO":
-        parts = data.split("|")
-        amount = int(parts[0])
-        card_photo_id = parts[1]
-        db_execute("INSERT INTO pending_charges (user_id, amount, photo_id, card_photo_id) VALUES (%s, %s, %s, %s)", (uid, amount, photo_id, card_photo_id))
-        r = db_execute("SELECT id FROM pending_charges WHERE user_id=%s ORDER BY id DESC LIMIT 1", (uid,), fetch=True)
-        charge_id = r[0]
-        clear_state(uid)
-        await update.message.reply_text("لطفا منتظر تایید باشید...", reply_markup=main_kb(uid))
-        admin_text = f"💳 درخواست شارژ کیف پول\n\n🆔 آیدی: {uid}\n👤 نام: {update.effective_user.full_name}\n💰 مبلغ: {amount:,} تومان\n\n📸 عکس کارت:"
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ تایید", callback_data=f"charge_ok_{charge_id}"), InlineKeyboardButton("❌ رد", callback_data=f"charge_no_{charge_id}")]])
-        try:
-            await context.bot.send_photo(ADMIN_ID, photo=card_photo_id, caption=admin_text)
-            await context.bot.send_photo(ADMIN_ID, photo=photo_id, caption=f"📸 رسید تراکنش کاربر {uid} - مبلغ: {amount:,} تومان", reply_markup=kb)
-        except Exception as e: logging.error(e)
         return
 
-app = ApplicationBuilder().token(TOKEN).build()
-app.add_handler(CommandHandler("start", start))
-app.add_handler(CallbackQueryHandler(on_callback))
-app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+# ==================== وب سرور برای رندر ====================
+async def health(request): return web.Response(text="Bot is alive")
 
-async def state_router(update, context):
-    uid = update.effective_user.id
-    state, data = get_state(uid)
-    if state == "WAIT_DIAMOND_MIO": return
-    if state == "WAIT_MIO_CARD": return
-    if state == "WAIT_DIAMOND_MONEY": return
-    if state == "WAIT_2FA": return
-    return await menu_router(update, context)
-app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, state_router))
-
-async def start_web_server():
-    async def handle(request): return web.Response(text="Bot is running ✅")
-    web_app = web.Application()
-    web_app.router.add_get('/', handle)
-    web_app.router.add_route('*', '/ping', handle)
-    runner = web.AppRunner(web_app)
+async def post_init(application):
+    app = web.Application()
+    app.router.add_get("/", health)
+    runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get('PORT', 10000))
-    site = web.TCPSite(runner, '0.0.0.0', port)
+    port = int(os.environ.get("PORT", 8080))
+    site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
+    logger.info(f"Web server running on port {port}")
 
-async def main():
-    await start_web_server()
-    async with app:
-        await app.start()
-        await app.updater.start_polling()
-        print("Bot started! ✅")
-        while True: await asyncio.sleep(3600)
+# ==================== اجرا ====================
+def main():
+    init_db()
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
 
-if __name__ == '__main__':
-    asyncio.run(main())
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CallbackQueryHandler(callback_router))
+    app.add_handler(MessageHandler(filters.PHOTO, photo_router))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    
+    logger.info("Bot started...")
+    app.run_polling(drop_pending_updates=True)
+
+if __name__ == "__main__":
+    main()
