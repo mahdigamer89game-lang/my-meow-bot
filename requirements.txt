@@ -1,5 +1,4 @@
 python-telegram-bot==21.10
-aiohttp==3.11.11
-asyncpg==0.30.0
 psycopg2-binary
-python-dotenv
+aiohttp
+telethon
