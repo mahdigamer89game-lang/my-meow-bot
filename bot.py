@@ -23,7 +23,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 # ==================== اطلاعات ثابت (هاردکد شده طبق درخواست) ====================
-TOKEN = "8985946672:AAEE0OGCl9-et8VKhN_PmdGOWzgQ81xduC8" # توکن جدیدت رو اینجا بذار
+TOKEN = "8985946672:AAFQZ1PKO3N5Wc3leBrNwnxu23GiAH7szxA" # توکن جدیدت رو اینجا بذار
 DATABASE_URL = "postgresql://meowuser:AnrVtkzHOf2bmKtYjDSLuOaRzwnvv9P8@dpg-dbmpbkbm8hqs73b3f560-a/meowbot_ot06"
 ADMIN_ID = 1713081033
 CARD_NUMBER = "5047061673513814"
@@ -31,7 +31,7 @@ CARD_NAME = "صادقی"
 
 API_ID = 3968109039681090
 API_HASH = "d6ba5b98765738ec07a49977e3b7f2a0"
-SESSION_STRING = "YOUR_SESSION_STRING_HERE" # <--- Session String خودت رو اینجا بذار
+SESSION_STRING = "1BJWap1wBuxoRcJrdtXYxSIzhC730kIQ4A5UN3ktWQod5HZ-FJShMoiPpDdPLCmHhk4JR0M9-9QdSnbLP4Ozaclo3UbzhoFvzCGOy5WPH4P2BrU8o4dnGcG9IrO0Vv5eBa6XLg2VwnzF8a1R-FaNvby1IwBEA2U9RlVqjSh0Y-ZFO2S_uw22TEDhR4i8ZQdD9gwFzTpiv3kIY71qlco3CKiyGYt6PUbjvo7R-SohLEnNwqmYJ-ONJZw6lHS9JRe_OhlwAJdCZQjts3PD33Jp7IIqrOMBF5crd7mRRCpuNtCTPXV-Sb9sybUGj5VcgVBdmMMAsr0CtMuJMELsMrCn-xFW6-nEafa0=" # <--- Session String خودت رو اینجا بذار
 MEOW_GROUP = "https://t.me/+wVJGSw-tT1I4NGI0"
 
 CHANNEL_1 = "@Channle_Meowie_Buy"
