@@ -14,7 +14,7 @@ from telegram.ext import (
 # ⬇️⬇️ فقط این دو خط را پر کنید ⬇️⬇️
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN environment variable is not set!")
+    raise ValueError("BOT_TOKEN not set!")
 ADMIN_ID  = 8401651348
 # ═══════════════════════════════════════════════════════════
 
@@ -35,7 +35,7 @@ DB_PATH = os.path.join(BASE_DIR, 'bot.db')
 
 # ═══════════════ دیتابیس ═══════════════
 def db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=20)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
     conn.execute("PRAGMA journal_mode=WAL;")
     return conn
 
@@ -43,11 +43,35 @@ def init_db():
     conn = db()
     try:
         c = conn.cursor()
-        c.execute('''CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT, balance INTEGER DEFAULT 0, referrer_id INTEGER)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS withdrawals (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount INTEGER, card TEXT, status TEXT DEFAULT 'pending', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS gift_codes (code TEXT PRIMARY KEY, amount INTEGER, capacity INTEGER, used_count INTEGER DEFAULT 0)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS gift_code_uses (code TEXT, user_id INTEGER, used_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (code, user_id))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, username TEXT, balance INTEGER DEFAULT 0, referrer_id INTEGER)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS withdrawals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount INTEGER,
+            card TEXT, status TEXT DEFAULT 'pending', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS gift_codes (
+            code TEXT PRIMARY KEY, amount INTEGER, capacity INTEGER, used_count INTEGER DEFAULT 0)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS gift_code_uses (
+            code TEXT, user_id INTEGER, used_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (code, user_id))''')
         conn.commit()
+        logger.info("Database initialized successfully")
+    finally:
+        conn.close()
+
+def ensure_user(uid, uname=None, ref=None):
+    conn = db()
+    try:
+        c = conn.cursor()
+        c.execute("SELECT 1 FROM users WHERE user_id=?", (uid,))
+        if c.fetchone():
+            if uname:
+                c.execute("UPDATE users SET username=? WHERE user_id=? AND (username IS NULL OR username != ?)", (uname, uid, uname))
+                conn.commit()
+            return False
+        c.execute("INSERT INTO users (user_id, username, referrer_id) VALUES (?,?,?)", (uid, uname, ref))
+        conn.commit()
+        logger.info(f"New user created: {uid}")
+        return True
     finally:
         conn.close()
 
@@ -60,21 +84,16 @@ def get_user(uid):
     finally:
         conn.close()
 
-def create_user(uid, uname, ref=None):
-    conn = db()
-    try:
-        c = conn.cursor()
-        c.execute("INSERT OR IGNORE INTO users (user_id, username, referrer_id) VALUES (?,?,?)", (uid, uname, ref))
-        conn.commit()
-    finally:
-        conn.close()
-
 def add_balance(uid, amount):
     conn = db()
     try:
         c = conn.cursor()
         c.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (amount, uid))
+        if c.rowcount == 0:
+            c.execute("INSERT INTO users (user_id, balance) VALUES (?, ?)", (uid, amount))
+            logger.info(f"User {uid} auto-created with balance {amount}")
         conn.commit()
+        logger.info(f"Balance added: uid={uid}, amount={amount}")
     finally:
         conn.close()
 
@@ -106,6 +125,7 @@ def atomic_withdraw(uid, amount, card):
         c.execute("INSERT INTO withdrawals (user_id, amount, card) VALUES (?,?,?)", (uid, amount, card))
         wid = c.lastrowid
         conn.commit()
+        logger.info(f"Withdrawal created: wid={wid}, uid={uid}, amount={amount}")
         return wid
     finally:
         conn.close()
@@ -119,6 +139,7 @@ def create_gift_code_db(amount, capacity):
             try:
                 c.execute("INSERT INTO gift_codes (code, amount, capacity) VALUES (?, ?, ?)", (code, amount, capacity))
                 conn.commit()
+                logger.info(f"Gift code created: {code}, amount={amount}, capacity={capacity}")
                 return code
             except sqlite3.IntegrityError:
                 continue
@@ -131,10 +152,12 @@ def atomic_redeem_code(uid, code_text):
     try:
         c = conn.cursor()
         code_text = code_text.upper().strip()
+        logger.info(f"Redeem attempt: uid={uid}, code={code_text}")
 
         c.execute("SELECT amount, capacity, used_count FROM gift_codes WHERE code=?", (code_text,))
         row = c.fetchone()
         if not row:
+            logger.warning(f"Code not found: {code_text}")
             return False, "کد هدیه نامعتبر است."
 
         amount, capacity, used_count = row
@@ -149,8 +172,11 @@ def atomic_redeem_code(uid, code_text):
         c.execute("INSERT INTO gift_code_uses (code, user_id) VALUES (?,?)", (code_text, uid))
         c.execute("UPDATE gift_codes SET used_count = used_count + 1 WHERE code=?", (code_text,))
         c.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (amount, uid))
+        if c.rowcount == 0:
+            c.execute("INSERT INTO users (user_id, balance) VALUES (?, ?)", (uid, amount))
 
         conn.commit()
+        logger.info(f"Code redeemed: uid={uid}, code={code_text}, amount={amount}")
         return True, amount
     except Exception as e:
         conn.rollback()
@@ -171,22 +197,12 @@ cancel_kb = ReplyKeyboardMarkup([["❌ کنسل"]], resize_keyboard=True)
 def to_english_digits(text):
     return text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
 
-def make_button(text, data, color=None):
-    kwargs = {"text": text, "callback_data": data}
-    if color:
-        kwargs["style"] = color
-    try:
-        return InlineKeyboardButton(**kwargs)
-    except TypeError:
-        return InlineKeyboardButton(text=text, callback_data=data)
-
 SUPPORT_INPUT, WITHDRAW_AMOUNT, WITHDRAW_CARD, ADMIN_REPLY, USER_GIFT, ADMIN_GIFT_AMOUNT, ADMIN_GIFT_CAPACITY, ADMIN_GIFT_CONFIRM = range(8)
 
 # ═══════════════ استارت و منو ═══════════════
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     user = update.effective_user
-    is_new = get_user(user.id) is None
 
     ref_id = None
     if context.args and context.args[0].isdigit():
@@ -194,26 +210,36 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if rid != user.id and get_user(rid):
             ref_id = rid
 
-    create_user(user.id, user.username, ref_id if is_new else None)
+    is_new = ensure_user(user.id, user.username, ref_id if ref_id else None)
 
     if is_new and ref_id:
         add_balance(ref_id, REFERRAL_REWARD)
         try:
             await context.bot.send_message(ref_id, f"🎉 یک کاربر جدید با لینک دعوت شما پیوست!\n💰 {REFERRAL_REWARD:,} میو پوینت اضافه شد.")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.error(f"Referral reward notification failed: {e}")
 
-    await update.message.reply_text("سلام گلاب به ربات میو پوینت رایگان خوش اومدی 🌸", reply_markup=get_main_keyboard(user.id))
+    await update.message.reply_text(
+        "سلام گلاب به ربات میو پوینت رایگان خوش اومدی 🌸",
+        reply_markup=get_main_keyboard(user.id)
+    )
     return ConversationHandler.END
 
 async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     row = get_user(update.effective_user.id)
-    await update.message.reply_text(f"💰 موجودی فعلی شما:\n\n{row[2] if row else 0:,} میو پوینت", reply_markup=get_main_keyboard(update.effective_user.id))
+    bal = row[2] if row else 0
+    await update.message.reply_text(
+        f"💰 موجودی فعلی شما:\n\n{bal:,} میو پوینت",
+        reply_markup=get_main_keyboard(update.effective_user.id)
+    )
 
 async def invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
     me = await context.bot.get_me()
     link = f"https://t.me/{me.username}?start={update.effective_user.id}"
-    await update.message.reply_text(f"👥 لینک دعوت اختصاصی شما:\n\n{link}\n\n🎁 با هر دعوت موفق، {REFERRAL_REWARD:,} میو پوینت دریافت کنید!", reply_markup=get_main_keyboard(update.effective_user.id))
+    await update.message.reply_text(
+        f"👥 لینک دعوت اختصاصی شما:\n\n{link}\n\n🎁 با هر دعوت موفق، {REFERRAL_REWARD:,} میو پوینت دریافت کنید!",
+        reply_markup=get_main_keyboard(update.effective_user.id)
+    )
 
 async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
@@ -222,6 +248,11 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     admin_kb = ReplyKeyboardMarkup([["🎁 ساخت کد هدیه"], ["🔙 بازگشت به منو"]], resize_keyboard=True)
     await update.message.reply_text("به پنل ادمین خوش آمدید.", reply_markup=admin_kb)
+    return ConversationHandler.END
+
+async def back_to_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text("منوی اصلی", reply_markup=get_main_keyboard(update.effective_user.id))
     return ConversationHandler.END
 
 # ═══════════════ پشتیبانی ═══════════════
@@ -261,12 +292,18 @@ async def support_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("منوی اصلی", reply_markup=main_kb)
         return ConversationHandler.END
 
-    btn = make_button("✅ پاسخ به پیام", f"reply_{u.id}", "success")
+    reply_btn = InlineKeyboardButton("✅ پاسخ به پیام", callback_data=f"reply_{u.id}")
+    reply_kb = InlineKeyboardMarkup([[reply_btn]])
+
     try:
-        await context.bot.send_message(ADMIN_ID, f"📩 پیام پشتیبانی جدید\n\n👤 آیدی: {u.id}\n🔗 یوزرنیم: @{u.username if u.username else 'ندارد'}\n\n💬 متن:\n{text}", reply_markup=InlineKeyboardMarkup([[btn]]))
+        await context.bot.send_message(
+            ADMIN_ID,
+            f"📩 پیام پشتیبانی جدید\n\n👤 آیدی: {u.id}\n🔗 یوزرنیم: @{u.username if u.username else 'ندارد'}\n\n💬 متن:\n{text}",
+            reply_markup=reply_kb
+        )
         await update.message.reply_text("✅ پیام شما برای پشتیبانی ارسال شد.", reply_markup=main_kb)
     except Exception as e:
-        logger.error(f"خطا در ارسال به ادمین: {e}")
+        logger.error(f"Support message send error: {e}")
         await update.message.reply_text("❌ خطا در ارسال پیام.", reply_markup=main_kb)
     return ConversationHandler.END
 
@@ -274,12 +311,20 @@ async def support_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_reply_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query.from_user.id != ADMIN_ID:
-        return await query.answer("⛔ دسترسی غیرمجاز", show_alert=True)
+        await query.answer("⛔ دسترسی غیرمجاز", show_alert=True)
+        return ConversationHandler.END
+
     try:
-        _, target_uid_str = query.data.split("_")
-        context.user_data['reply_to_user'] = int(target_uid_str)
-    except Exception:
-        return await query.answer("❌ داده نامعتبر")
+        parts = query.data.split("_")
+        if len(parts) != 2:
+            await query.answer("❌ داده نامعتبر")
+            return ConversationHandler.END
+        target_uid = int(parts[1])
+        context.user_data['reply_to_user'] = target_uid
+    except Exception as e:
+        logger.error(f"Reply callback parse error: {e}")
+        await query.answer("❌ داده نامعتبر")
+        return ConversationHandler.END
 
     try:
         await query.edit_message_reply_markup(reply_markup=None)
@@ -287,7 +332,11 @@ async def admin_reply_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         pass
 
     await query.answer()
-    await context.bot.send_message(chat_id=ADMIN_ID, text=f"لطفا جواب خود را وارد کنید (برای کاربر {context.user_data['reply_to_user']}):", reply_markup=cancel_kb)
+    await context.bot.send_message(
+        chat_id=ADMIN_ID,
+        text=f"لطفا جواب خود را وارد کنید (برای کاربر {target_uid}):",
+        reply_markup=cancel_kb
+    )
     return ADMIN_REPLY
 
 async def admin_reply_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -298,7 +347,7 @@ async def admin_reply_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text("❌ لطفا فقط متن ارسال کنید.", reply_markup=cancel_kb)
         return ADMIN_REPLY
 
-    if "پنل ادمین" in text or "ساخت کد هدیه" in text or "بازگشت به منو" in text:
+    if text in ["⚙️ پنل ادمین", "🎁 ساخت کد هدیه", "🔙 بازگشت به منو"]:
         await update.message.reply_text("شما در حال پاسخ به کاربر هستید! ابتدا روی ❌ کنسل بزنید.", reply_markup=cancel_kb)
         return ADMIN_REPLY
 
@@ -310,7 +359,7 @@ async def admin_reply_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await context.bot.send_message(chat_id=target_uid, text=f"📬 پاسخ پشتیبانی:\n\n{text}")
         await update.message.reply_text("✅ پاسخ پیام ارسال شد.", reply_markup=get_main_keyboard(update.effective_user.id))
     except Exception as e:
-        logger.error(f"خطا در ارسال پاسخ: {e}")
+        logger.error(f"Admin reply send error: {e}")
         await update.message.reply_text("❌ ارسال پاسخ پیام با خطا مواجه شد.", reply_markup=get_main_keyboard(update.effective_user.id))
 
     context.user_data.clear()
@@ -347,11 +396,17 @@ async def user_gift_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     success, result = atomic_redeem_code(u.id, text)
     if success:
-        await update.message.reply_text(f"🎉 تبریک! کد هدیه با موفقیت ثبت شد.\n💰 {result:,} میو پوینت به موجودی شما اضافه شد.", reply_markup=main_kb)
+        await update.message.reply_text(
+            f"🎉 تبریک! کد هدیه با موفقیت ثبت شد.\n💰 {result:,} میو پوینت به موجودی شما اضافه شد.",
+            reply_markup=main_kb
+        )
         context.user_data.clear()
         return ConversationHandler.END
     else:
-        await update.message.reply_text(f"❌ {result}\nلطفا کد را دوباره وارد کنید یا روی کنسل بزنید.", reply_markup=cancel_kb)
+        await update.message.reply_text(
+            f"❌ {result}\nلطفا کد را دوباره وارد کنید یا روی کنسل بزنید.",
+            reply_markup=cancel_kb
+        )
         return USER_GIFT
 
 # ═══════════════ سیستم ساخت کد (ادمین) ═══════════════
@@ -380,7 +435,10 @@ async def admin_gift_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['gift_amount'] = int(text)
 
     unlimited_kb = ReplyKeyboardMarkup([["♾ ظرفیت نامحدود"], ["❌ کنسل"]], resize_keyboard=True)
-    await update.message.reply_text("ظرفیت کد چقدر باشد؟ (اگر ۳ نفر بزنید، بعد از ۳ نفر کد باطل می‌شود)", reply_markup=unlimited_kb)
+    await update.message.reply_text(
+        "ظرفیت کد چقدر باشد؟ (اگر ۳ نفر بزنید، بعد از ۳ نفر کد باطل می‌شود)",
+        reply_markup=unlimited_kb
+    )
     return ADMIN_GIFT_CAPACITY
 
 async def admin_gift_capacity(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -410,8 +468,8 @@ async def admin_gift_capacity(update: Update, context: ContextTypes.DEFAULT_TYPE
     context.user_data['gift_capacity'] = capacity
     capacity_str = "نامحدود" if capacity == -1 else f"{capacity} نفر"
 
-    btn_create = make_button("✅ ساخت کد هدیه", "confirm_create_gift", "success")
-    btn_cancel = make_button("❌ باطل کردن کد هدیه", "confirm_cancel_gift", "danger")
+    btn_create = InlineKeyboardButton("✅ ساخت کد هدیه", callback_data="confirm_create_gift")
+    btn_cancel = InlineKeyboardButton("❌ باطل کردن کد هدیه", callback_data="confirm_cancel_gift")
 
     await update.message.reply_text(
         f"اطلاعات کد هدیه:\n\n💰 مقدار: {context.user_data['gift_amount']:,} میو پوینت\n👥 ظرفیت: {capacity_str}\n\nآیا تایید می‌کنید؟",
@@ -422,7 +480,8 @@ async def admin_gift_capacity(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def admin_gift_confirm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query.from_user.id != ADMIN_ID:
-        return await query.answer("⛔ دسترسی غیرمجاز", show_alert=True)
+        await query.answer("⛔ دسترسی غیرمجاز", show_alert=True)
+        return ConversationHandler.END
 
     if query.data == "confirm_cancel_gift":
         try:
@@ -437,7 +496,7 @@ async def admin_gift_confirm_callback(update: Update, context: ContextTypes.DEFA
         amount = context.user_data.get('gift_amount')
         capacity = context.user_data.get('gift_capacity')
 
-        if not amount or not capacity:
+        if amount is None or capacity is None:
             try:
                 await query.edit_message_text("❌ خطا در اطلاعات.", reply_markup=None)
             except Exception:
@@ -454,10 +513,18 @@ async def admin_gift_confirm_callback(update: Update, context: ContextTypes.DEFA
             return ConversationHandler.END
 
         capacity_str = "نامحدود" if capacity == -1 else f"{capacity} نفر"
+
         try:
-            await query.edit_message_text(f"✅ کد هدیه ساخته شد!\n\n🎁 کد: {code}\n💰 مقدار: {amount:,} میو پوینت\n👥 ظرفیت: {capacity_str}", parse_mode="Markdown", reply_markup=None)
-        except Exception:
-            await context.bot.send_message(ADMIN_ID, f"✅ کد هدیه ساخته شد!\n\n🎁 کد: {code}\n💰 مقدار: {amount:,} میو پوینت\n👥 ظرفیت: {capacity_str}", parse_mode="Markdown")
+            await query.edit_message_text(
+                f"✅ کد هدیه ساخته شد!\n\n🎁 کد: {code}\n\n💰 مقدار: {amount:,} میو پوینت\n👥 ظرفیت: {capacity_str}",
+                reply_markup=None
+            )
+        except Exception as e:
+            logger.error(f"Edit message failed: {e}")
+            await context.bot.send_message(
+                ADMIN_ID,
+                f"✅ کد هدیه ساخته شد!\n\n🎁 کد: {code}\n\n💰 مقدار: {amount:,} میو پوینت\n👥 ظرفیت: {capacity_str}"
+            )
 
         await context.bot.send_message(ADMIN_ID, "به منو بازگشتید.", reply_markup=get_main_keyboard(ADMIN_ID))
         context.user_data.clear()
@@ -473,13 +540,20 @@ async def admin_gift_confirm_text(update: Update, context: ContextTypes.DEFAULT_
         context.user_data.clear()
         return ConversationHandler.END
 
-    await update.message.reply_text("لطفا یکی از دکمه‌های شیشه‌ای (سبز یا قرمز) را بزنید.", reply_markup=cancel_kb)
+    await update.message.reply_text(
+        "لطفا یکی از دکمه‌های شیشه‌ای را بزنید.",
+        reply_markup=cancel_kb
+    )
     return ADMIN_GIFT_CONFIRM
 
 # ═══════════════ برداشت ═══════════════
 async def withdraw_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     row = get_user(update.effective_user.id)
-    await update.message.reply_text(f"لطفا موجودی موردنظر خود را ارسال کنید\nحداقل برداشت {MIN_WITHDRAW:,} است\n\n💰 موجودی: {row[2] if row else 0:,}", reply_markup=cancel_kb)
+    bal = row[2] if row else 0
+    await update.message.reply_text(
+        f"لطفا موجودی موردنظر خود را ارسال کنید\nحداقل برداشت {MIN_WITHDRAW:,} است\n\n💰 موجودی: {bal:,}",
+        reply_markup=cancel_kb
+    )
     return WITHDRAW_AMOUNT
 
 async def withdraw_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -551,13 +625,17 @@ async def withdraw_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ موجودی کافی نیست.", reply_markup=get_main_keyboard(u.id))
         return ConversationHandler.END
 
-    btn_ok = make_button("✅ تایید", f"wd_approve_{wid}", "success")
-    btn_no = make_button("❌ رد", f"wd_reject_{wid}", "danger")
+    btn_ok = InlineKeyboardButton("✅ تایید", callback_data=f"wd_approve_{wid}")
+    btn_no = InlineKeyboardButton("❌ رد", callback_data=f"wd_reject_{wid}")
 
     try:
-        await context.bot.send_message(ADMIN_ID, f"کاربر {u.id} درخواست برداشت داد !\n\n~مبلغ : {amount:,}\n~شماره کارت : {text}\n\n🆔 شماره: {wid}", reply_markup=InlineKeyboardMarkup([[btn_ok, btn_no]]))
+        await context.bot.send_message(
+            ADMIN_ID,
+            f"کاربر {u.id} درخواست برداشت داد !\n\n~مبلغ : {amount:,}\n~شماره کارت : {text}\n\n🆔 شماره: {wid}",
+            reply_markup=InlineKeyboardMarkup([[btn_ok, btn_no]])
+        )
     except Exception as e:
-        logger.error(f"خطا در ارسال فرم: {e}")
+        logger.error(f"Withdraw form send error: {e}")
         add_balance(u.id, amount)
         update_withdrawal_status(wid, 'failed')
         await update.message.reply_text("❌ خطا. مبلغ برگشت داده شد.", reply_markup=get_main_keyboard(u.id))
@@ -571,21 +649,31 @@ async def withdraw_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def withdrawal_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query.from_user.id != ADMIN_ID:
-        return await query.answer("⛔ دسترسی غیرمجاز", show_alert=True)
+        await query.answer("⛔ دسترسی غیرمجاز", show_alert=True)
+        return
 
     try:
-        _, action, wid_str = query.data.split("_")
-        row = get_withdrawal(int(wid_str))
-    except Exception:
-        return await query.answer("❌ داده نامعتبر")
+        parts = query.data.split("_")
+        if len(parts) != 3:
+            await query.answer("❌ داده نامعتبر", show_alert=True)
+            return
+        _, action, wid_str = parts
+        wid = int(wid_str)
+        row = get_withdrawal(wid)
+    except Exception as e:
+        logger.error(f"Withdrawal callback parse error: {e}")
+        await query.answer("❌ داده نامعتبر", show_alert=True)
+        return
 
     if not row:
-        return await query.answer("❌ یافت نشد", show_alert=True)
+        await query.answer("❌ درخواست یافت نشد", show_alert=True)
+        return
 
     _, user_id, amount, card, status, _ = row
 
     if status != 'pending':
-        return await query.answer(f"⚠️ قبلا پردازش شده ({status}).", show_alert=True)
+        await query.answer(f"⚠️ قبلا پردازش شده ({status}).", show_alert=True)
+        return
 
     if action == "approve":
         update_withdrawal_status(row[0], 'approved')
@@ -598,6 +686,8 @@ async def withdrawal_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         except Exception:
             pass
         await query.answer("تایید شد.")
+        logger.info(f"Withdrawal {wid} approved for user {user_id}")
+
     elif action == "reject":
         update_withdrawal_status(row[0], 'rejected')
         add_balance(user_id, amount)
@@ -610,14 +700,18 @@ async def withdrawal_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         except Exception:
             pass
         await query.answer("رد شد.")
+        logger.info(f"Withdrawal {wid} rejected for user {user_id}")
 
 # ═══════════════ مدیریت خطاهای کلی ═══════════════
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error("خطا در ربات:", exc_info=context.error)
+    logger.error("Bot error:", exc_info=context.error)
 
 # ═══════════════ اجرا ═══════════════
 def main():
     init_db()
+    ensure_user(ADMIN_ID, None)
+    logger.info(f"Admin ID ensured: {ADMIN_ID}")
+
     app = Application.builder().token(BOT_TOKEN).build()
 
     admin_reply_conv = ConversationHandler(
@@ -628,11 +722,12 @@ def main():
                 MessageHandler(filters.TEXT & ~filters.COMMAND, admin_reply_message)
             ]
         },
-        fallbacks=[CommandHandler("start", start)], allow_reentry=True
+        fallbacks=[CommandHandler("start", start)],
+        allow_reentry=True
     )
 
     admin_gift_conv = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("🎁 ساخت کد هدیه"), admin_gift_start)],
+        entry_points=[MessageHandler(filters.Regex("ساخت کد هدیه"), admin_gift_start)],
         states={
             ADMIN_GIFT_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, admin_gift_amount)],
             ADMIN_GIFT_CAPACITY: [MessageHandler(filters.TEXT & ~filters.COMMAND, admin_gift_capacity)],
@@ -642,7 +737,8 @@ def main():
                 MessageHandler(filters.TEXT & ~filters.COMMAND, admin_gift_confirm_text)
             ]
         },
-        fallbacks=[CommandHandler("start", start)], allow_reentry=True
+        fallbacks=[CommandHandler("start", start)],
+        allow_reentry=True
     )
 
     user_conv = ConversationHandler(
@@ -650,7 +746,6 @@ def main():
             MessageHandler(filters.Regex("پشتیبانی"), support_start),
             MessageHandler(filters.Regex("برداشت"), withdraw_start),
             MessageHandler(filters.Regex("کد هدیه"), user_gift_start),
-            MessageHandler(filters.Regex("پنل ادمین"), admin_panel),
         ],
         states={
             SUPPORT_INPUT: [
@@ -670,7 +765,8 @@ def main():
                 MessageHandler(filters.TEXT & ~filters.COMMAND, user_gift_code)
             ],
         },
-        fallbacks=[CommandHandler("start", start)], allow_reentry=True
+        fallbacks=[CommandHandler("start", start)],
+        allow_reentry=True
     )
 
     app.add_handler(admin_reply_conv)
@@ -679,13 +775,14 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.Regex("موجودی"), balance))
     app.add_handler(MessageHandler(filters.Regex("دعوت دوستان"), invite))
-    app.add_handler(MessageHandler(filters.Regex("بازگشت به منو"), admin_panel))
+    app.add_handler(MessageHandler(filters.Regex("پنل ادمین"), admin_panel))
+    app.add_handler(MessageHandler(filters.Regex("بازگشت به منو"), back_to_main))
     app.add_handler(CallbackQueryHandler(withdrawal_callback, pattern=r"^wd_(approve|reject)_\d+$"))
 
     app.add_error_handler(error_handler)
     logger.info("مشتی بات ران شد 🚀")
 
-    # 👇 این دو خط برای Python 3.14 اضافه شده
+    # 👇 برای Python 3.14
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
