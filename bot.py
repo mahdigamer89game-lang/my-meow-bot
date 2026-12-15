@@ -4,6 +4,8 @@ import logging
 import os
 import random
 import string
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, ConversationHandler,
@@ -12,9 +14,7 @@ from telegram.ext import (
 
 # ═══════════════════════════════════════════════════════════
 # ⬇️⬇️ فقط این دو خط را پر کنید ⬇️⬇️
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN not set!")
+BOT_TOKEN = "8902709800:AAF4a0qeKAQYDap2kcP1Heb_okF9tgfReG0"
 ADMIN_ID  = 8401651348
 # ═══════════════════════════════════════════════════════════
 
@@ -32,6 +32,25 @@ REFERRAL_REWARD = 1_000_000
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, 'bot.db')
+
+# ═══════════════ سرور سلامت (برای Render) ═══════════════
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-type', 'text/plain; charset=utf-8')
+        self.end_headers()
+        self.wfile.write(b'OK - Bot is running')
+
+    def log_message(self, format, *args):
+        # جلوگیری از پر شدن لاگ با درخواست‌های Health Check
+        pass
+
+def start_health_check_server():
+    port = int(os.environ.get("PORT", "8080"))
+    server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logger.info(f"Health check server started on port {port}")
 
 # ═══════════════ دیتابیس ═══════════════
 def db():
@@ -711,6 +730,9 @@ def main():
     init_db()
     ensure_user(ADMIN_ID, None)
     logger.info(f"Admin ID ensured: {ADMIN_ID}")
+
+    # سرور سلامت را قبل از بات راه‌اندازی کن (برای Render)
+    start_health_check_server()
 
     app = Application.builder().token(BOT_TOKEN).build()
 
