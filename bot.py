@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 import logging
 import os
@@ -681,6 +682,11 @@ def main():
 
     app.add_error_handler(error_handler)
     logger.info("مشتی بات ران شد 🚀")
+
+    # 👇 این دو خط برای Python 3.14 اضافه شده
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
